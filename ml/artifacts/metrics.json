@@ -1,0 +1,80 @@
+{
+  "model_name": "Dual-Branch EfficientNet-B0 (RGB + ELA)",
+  "classes": [
+    "Authentic",
+    "Morphed / Tampered",
+    "AI-Generated"
+  ],
+  "test_samples": 675,
+  "accuracy": 0.9467,
+  "macro_f1": 0.9465,
+  "per_class": {
+    "Authentic": {
+      "precision": 0.9315,
+      "recall": 0.9067,
+      "f1-score": 0.9189,
+      "support": 225
+    },
+    "Morphed / Tampered": {
+      "precision": 0.9356,
+      "recall": 0.9689,
+      "f1-score": 0.952,
+      "support": 225
+    },
+    "AI-Generated": {
+      "precision": 0.9731,
+      "recall": 0.9644,
+      "f1-score": 0.9688,
+      "support": 225
+    }
+  },
+  "confusion_matrix": [
+    [
+      204,
+      15,
+      6
+    ],
+    [
+      7,
+      218,
+      0
+    ],
+    [
+      8,
+      0,
+      217
+    ]
+  ],
+  "history": [
+    {
+      "epoch": 1,
+      "train_loss": 0.4412,
+      "train_acc": 0.8092,
+      "val_acc": 0.8933
+    },
+    {
+      "epoch": 2,
+      "train_loss": 0.1621,
+      "train_acc": 0.9387,
+      "val_acc": 0.9096
+    },
+    {
+      "epoch": 3,
+      "train_loss": 0.0719,
+      "train_acc": 0.9746,
+      "val_acc": 0.9244
+    },
+    {
+      "epoch": 4,
+      "train_loss": 0.0264,
+      "train_acc": 0.9933,
+      "val_acc": 0.9348
+    },
+    {
+      "epoch": 5,
+      "train_loss": 0.0155,
+      "train_acc": 0.9962,
+      "val_acc": 0.9289
+    }
+  ]
+}
