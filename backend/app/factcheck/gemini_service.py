@@ -12,6 +12,7 @@ from urllib.parse import urlparse
 from dotenv import load_dotenv
 from pydantic import BaseModel, Field, ValidationError
 
+from .llm_provider import LLMProvider
 from .schemas import (
     ClaimCategory,
     ClaimVerdictStatus,
@@ -25,9 +26,9 @@ from .source_evaluator import classify_source, rank_and_filter_sources
 
 DEFAULT_GEMINI_MODEL = "gemini-3.5-flash-lite"
 FALLBACK_GEMINI_MODELS = (
+    "gemini-3.1-flash-lite",
     "gemini-3.5-flash-lite",
     "gemini-3.8-flash",
-    "gemini-3.5-flash",
 )
 
 BACKEND_DIR = Path(__file__).resolve().parents[2]
@@ -394,9 +395,9 @@ class GeminiFactService:
                 500,
                 "Official `google-genai` SDK is not installed on the backend.",
             ) from exc
-        # Allow 45s per model call while disabling slow multi-retry backoff
+        # Keep per-model timeout at 12s and 1 attempt so rotation across healthy models stays fast
         http_opts = types.HttpOptions(
-            timeout=45000,
+            timeout=12000,
             retry_options=types.HttpRetryOptions(attempts=1),
         )
         self._cached_client = genai.Client(api_key=api_key, http_options=http_opts)
@@ -540,26 +541,59 @@ class GeminiFactService:
         """
         from google.genai import types
 
-        extract_cfg = types.GenerateContentConfig(
-            response_mime_type="application/json",
-            response_schema=GeminiExtractionDraft,
-            temperature=0.0,
-        )
-        extract_prompt = (
-            "Split the following user text into individual atomic claims across ANY subject (sports, celebrities, finance, politics, tech, science, history, news). "
-            "Classify each claim_type as factual, opinion, prediction, historical, financial_live, or financial_historical. "
-            "Provide 2 concise web search queries for every non-opinion claim.\n\n"
-            f"TEXT:\n\"\"\"\n{chunk_text}\n\"\"\""
-        )
-        ext_resp, active_model, _ = await self._call_with_model_fallback(
-            client, model_name, extract_prompt, extract_cfg
-        )
-
-        ext_obj = _extract_json_object(str(getattr(ext_resp, "text", "") or ""))
-        try:
-            extracted = GeminiExtractionDraft.model_validate(ext_obj)
-        except ValidationError as exc:
-            raise GeminiServiceError(502, "Gemini returned invalid claim extraction JSON.") from exc
+        # Skip an extra Gemini extraction call on short single-claim inputs to halve latency and token usage
+        stripped = chunk_text.strip()
+        sent_splits = [s for s in re.split(r"(?<=[.!?])\s+", stripped) if s.strip()]
+        if len(stripped) <= 220 and len(sent_splits) <= 1:
+            local_claims = LLMProvider()._local_extract_claims(stripped)
+            extracted = GeminiExtractionDraft(
+                claims=[
+                    GeminiExtractedClaimItem(
+                        original_statement=c.original_statement,
+                        claim_type=c.claim_type,
+                        domain_topic=c.domain_topic,
+                        search_queries=c.search_queries or [c.original_statement],
+                    )
+                    for c in local_claims
+                ]
+            )
+            active_model = model_name
+        else:
+            extract_cfg = types.GenerateContentConfig(
+                response_mime_type="application/json",
+                response_schema=GeminiExtractionDraft,
+                temperature=0.0,
+                max_output_tokens=1024,
+            )
+            extract_prompt = (
+                "Split the following user text into individual atomic claims across ANY subject (sports, celebrities, finance, politics, tech, science, history, news). "
+                "Classify each claim_type as factual, opinion, prediction, historical, financial_live, or financial_historical. "
+                "Provide 2 concise web search queries for every non-opinion claim.\n\n"
+                f"TEXT:\n\"\"\"\n{chunk_text}\n\"\"\""
+            )
+            try:
+                ext_resp, active_model, _ = await self._call_with_model_fallback(
+                    client, model_name, extract_prompt, extract_cfg
+                )
+                ext_obj = _extract_json_object(str(getattr(ext_resp, "text", "") or ""))
+                extracted = GeminiExtractionDraft.model_validate(ext_obj)
+            except GeminiServiceError as exc:
+                if exc.status_code not in (503, 504):
+                    raise
+                local_claims = LLMProvider()._local_extract_claims(stripped)
+                extracted = GeminiExtractionDraft(
+                    claims=[
+                        GeminiExtractedClaimItem(
+                            original_statement=c.original_statement,
+                            claim_type=c.claim_type,
+                            domain_topic=c.domain_topic,
+                            search_queries=c.search_queries or [c.original_statement],
+                        )
+                        for c in local_claims
+                    ]
+                )
+            except ValidationError as exc:
+                raise GeminiServiceError(502, "Gemini returned invalid claim extraction JSON.") from exc
 
         search_agg = LiveSearchAggregator(timeout_sec=4.0)
         claim_sources_map: Dict[int, List[SourceEvidence]] = {}
@@ -612,12 +646,53 @@ class GeminiFactService:
             "Preserve exact facts, dates, and numbers from retrieved sources and keep claim ordering 1-to-1.\n\n"
             + "\n\n".join(evidence_blocks)
         )
-        ver_resp, active_model, _ = await self._call_with_model_fallback(
-            client, active_model, verify_prompt, verify_cfg
-        )
+        validated: Optional[GeminiPayloadDraft] = None
+        try:
+            ver_resp, active_model, _ = await self._call_with_model_fallback(
+                client, active_model, verify_prompt, verify_cfg
+            )
+            ver_obj = _extract_json_object(str(getattr(ver_resp, "text", "") or ""))
+            validated = self._validate_or_none(ver_obj)
+        except GeminiServiceError as exc:
+            if exc.status_code not in (503, 504):
+                raise
+            # Graceful fallback when Google's inference servers hit transient 503/504 overload:
+            # evaluate the already-retrieved live sources locally instead of failing the request.
+            local_llm = LLMProvider()
+            local_drafts: List[GeminiClaimDraft] = []
+            for idx, item in enumerate(extracted.claims):
+                local_ext = local_llm._local_extract_claims(item.original_statement)[0]
+                srcs = claim_sources_map.get(idx, [])
+                if item.claim_type == "opinion":
+                    local_res = {
+                        "status": "OPINION",
+                        "confidence": 92.0,
+                        "explanation": "Expresses a personal viewpoint or subjective evaluation rather than a verifiable fact.",
+                        "real_world_info": "Subjective value judgment without an objective factual ground truth.",
+                    }
+                else:
+                    local_res = local_llm._local_verify_claim(local_ext, srcs)
+                local_drafts.append(
+                    GeminiClaimDraft(
+                        original_statement=item.original_statement,
+                        claim_type=item.claim_type,
+                        domain_topic=item.domain_topic,
+                        status=local_res["status"],
+                        confidence=float(local_res.get("confidence", 50.0)),
+                        explanation=str(local_res.get("explanation", "")),
+                        real_world_info=str(local_res.get("real_world_info", "")),
+                        supporting_evidence=[f"[{s.publisher}] {s.snippet}" for s in srcs[:3]],
+                    )
+                )
+            validated = GeminiPayloadDraft(
+                claims=local_drafts,
+                summary=(
+                    f"Analyzed {len(local_drafts)} claim(s) against retrieved live web sources "
+                    f"(Gemini experienced a temporary upstream {exc.status_code} timeout, so evidence adjudication completed locally)."
+                ),
+            )
+            active_model = f"{active_model} (503/504 Fallback)"
 
-        ver_obj = _extract_json_object(str(getattr(ver_resp, "text", "") or ""))
-        validated = self._validate_or_none(ver_obj)
         if validated is None:
             raise GeminiServiceError(502, "Gemini returned invalid verification JSON.")
 

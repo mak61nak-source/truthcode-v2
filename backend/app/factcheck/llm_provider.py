@@ -220,9 +220,9 @@ class LLMProvider:
             else:
                 ctype = "factual"
 
-            queries = [stmt]
-            if entities:
-                queries.insert(0, " ".join(entities[:2]))
+            stop = {"the", "a", "an", "is", "was", "are", "were", "at", "of", "in", "on", "for", "to", "by", "that", "this", "worth", "and", "or", "as", "with"}
+            keyword_q = " ".join(w for w in re.findall(r"[A-Za-z0-9'-]+", stmt) if w.lower() not in stop)[:80]
+            queries = [q for q in [keyword_q, stmt, " ".join(entities[:2]) if entities else ""] if q]
             out.append(
                 ExtractedClaim(
                     claim_id=f"CLM-{idx:02d}-{uuid.uuid4().hex[:4].upper()}",
