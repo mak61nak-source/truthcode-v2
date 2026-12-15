@@ -523,3 +523,26 @@ def test_private_link_access_gate(client, monkeypatch):
     client.cookies.clear()
     hdr_ok = client.get("/api/v1/factcheck/providers", headers={"X-Access-Token": "my-secret-invite-token"})
     assert hdr_ok.status_code == 200
+
+
+
+def test_factcheck_rate_limit_protection(client, monkeypatch):
+    from app import main as app_main
+
+    monkeypatch.setenv("LLM_PROVIDER", "local")
+    monkeypatch.setenv("MAX_FACTCHECKS_PER_MINUTE", "2")
+    monkeypatch.setenv("MAX_DAILY_FACTCHECKS", "100")
+    app_main._RATE_BUCKETS.clear()
+    app_main._DAILY_FACTCHECK_COUNTS.clear()
+
+    ok1 = client.post("/api/v1/factcheck", json={"text": "Football is the best sport ever."})
+    ok2 = client.post("/api/v1/factcheck", json={"text": "Cricket is arguably very popular."})
+    blocked = client.post("/api/v1/factcheck", json={"text": "Music is wonderful."})
+
+    assert ok1.status_code == 200
+    assert ok2.status_code == 200
+    assert blocked.status_code == 429
+    assert "Rate limit exceeded" in blocked.json()["detail"]
+
+    app_main._RATE_BUCKETS.clear()
+    app_main._DAILY_FACTCHECK_COUNTS.clear()

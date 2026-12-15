@@ -603,6 +603,7 @@ class GeminiFactService:
             response_mime_type="application/json",
             response_schema=GeminiPayloadDraft,
             temperature=0.0,
+            max_output_tokens=2048,
             system_instruction=SYSTEM_INSTRUCTION,
         )
         verify_prompt = (
@@ -662,7 +663,7 @@ class GeminiFactService:
         claim_counter = 0
 
         # Bound chunk count on extremely massive inputs to avoid runaway API costs
-        for chunk_text in text_chunks[:4]:
+        for chunk_text in text_chunks[:2]:
             (
                 payload,
                 ground_chunks,

@@ -416,8 +416,41 @@ def factcheck_providers():
     }
 
 
+_RATE_BUCKETS: Dict[str, List[float]] = {}
+_DAILY_FACTCHECK_COUNTS: Dict[str, int] = {}
+
+
+def _enforce_factcheck_rate_limit(request: Request) -> None:
+    per_min = int(os.getenv("MAX_FACTCHECKS_PER_MINUTE", "10"))
+    daily_max = int(os.getenv("MAX_DAILY_FACTCHECKS", "200"))
+    now = time.monotonic()
+
+    forwarded_for = (request.headers.get("x-forwarded-for") or "").split(",")[0].strip()
+    client_ip = forwarded_for or (request.client.host if request.client else "unknown")
+
+    recent = [ts for ts in _RATE_BUCKETS.get(client_ip, []) if now - ts < 60.0]
+    if len(recent) >= per_min:
+        raise HTTPException(
+            status_code=429,
+            detail=f"Rate limit exceeded (max {per_min} fact checks per minute). Wait briefly before retrying.",
+        )
+    recent.append(now)
+    _RATE_BUCKETS[client_ip] = recent
+
+    today = datetime.now(timezone.utc).strftime("%Y-%m-%d")
+    count = _DAILY_FACTCHECK_COUNTS.get(today, 0)
+    if count >= daily_max:
+        raise HTTPException(
+            status_code=429,
+            detail=f"Daily server verification quota ({daily_max}) reached to protect API usage.",
+        )
+    _DAILY_FACTCHECK_COUNTS.clear()
+    _DAILY_FACTCHECK_COUNTS[today] = count + 1
+
+
 @app.post("/api/v1/factcheck")
-async def run_fact_check(payload: FactCheckRequest):
+async def run_fact_check(payload: FactCheckRequest, request: Request):
+    _enforce_factcheck_rate_limit(request)
     try:
         report = await fact_engine.verify_text(payload.text)
     except GeminiServiceError as exc:
