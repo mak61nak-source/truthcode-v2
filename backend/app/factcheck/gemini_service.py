@@ -27,9 +27,7 @@ DEFAULT_GEMINI_MODEL = "gemini-3.5-flash-lite"
 FALLBACK_GEMINI_MODELS = (
     "gemini-3.5-flash-lite",
     "gemini-3.8-flash",
-    "gemini-3.6-flash",
     "gemini-3.5-flash",
-    "gemini-3.1-flash-lite",
 )
 
 BACKEND_DIR = Path(__file__).resolve().parents[2]
@@ -367,6 +365,10 @@ class GeminiFactService:
             or DEFAULT_GEMINI_MODEL
         )
         self._injected_client = client
+        self._cached_client: Any = None
+        self._cached_api_key: str = ""
+        self._grounding_blocked_until: float = 0.0
+        self._report_cache: Dict[str, Tuple[float, FactCheckReport]] = {}
 
     def is_configured(self) -> bool:
         if self._injected_client is not None:
@@ -382,14 +384,24 @@ class GeminiFactService:
                 503,
                 "GEMINI_API_KEY is not configured. Add GEMINI_API_KEY to v2/backend/.env.",
             )
+        if self._cached_client is not None and self._cached_api_key == api_key:
+            return self._cached_client
         try:
             from google import genai
+            from google.genai import types
         except ImportError as exc:
             raise GeminiServiceError(
                 500,
                 "Official `google-genai` SDK is not installed on the backend.",
             ) from exc
-        return genai.Client(api_key=api_key)
+        # Disable SDK's 31s exponential backoff retries so fallback runs immediately
+        http_opts = types.HttpOptions(
+            timeout=15000,
+            retry_options=types.HttpRetryOptions(attempts=1),
+        )
+        self._cached_client = genai.Client(api_key=api_key, http_options=http_opts)
+        self._cached_api_key = api_key
+        return self._cached_client
 
     async def _call_with_model_fallback(
         self,
@@ -447,6 +459,10 @@ class GeminiFactService:
         from google.genai import types
 
         client = self._get_client()
+        # Skip repeated 429 grounding probes when free-tier grounding quota was recently rejected
+        if self._injected_client is None and time.monotonic() < self._grounding_blocked_until:
+            return await self._generate_hybrid_web_chunk(client, self.model, chunk_text)
+
         config = types.GenerateContentConfig(
             tools=[types.Tool(google_search=types.GoogleSearch())],
             temperature=0.0,
@@ -467,6 +483,8 @@ class GeminiFactService:
         )
 
         if grounding_quota_blocked or response is None:
+            if grounding_quota_blocked and self._injected_client is None:
+                self._grounding_blocked_until = time.monotonic() + 900.0
             return await self._generate_hybrid_web_chunk(client, active_model, chunk_text)
 
         raw_text = str(getattr(response, "text", "") or "")
@@ -540,19 +558,20 @@ class GeminiFactService:
         except ValidationError as exc:
             raise GeminiServiceError(502, "Gemini returned invalid claim extraction JSON.") from exc
 
-        search_agg = LiveSearchAggregator()
+        search_agg = LiveSearchAggregator(timeout_sec=4.0)
         claim_sources_map: Dict[int, List[SourceEvidence]] = {}
         all_queries: List[str] = []
         used_providers: List[str] = []
-        evidence_blocks: List[str] = []
+        evidence_blocks: List[str] = [""] * len(extracted.claims)
 
-        for idx, item in enumerate(extracted.claims):
+        async def _research_claim(idx: int, item: GeminiExtractedClaimItem) -> None:
             q_list = item.search_queries or [item.original_statement]
             if item.claim_type == "opinion":
                 claim_sources_map[idx] = []
-                evidence_blocks.append(f"CLAIM {idx + 1}: {item.original_statement}\nTYPE: opinion\nSOURCES: None (subjective opinion).")
-                continue
-
+                evidence_blocks[idx] = (
+                    f"CLAIM {idx + 1}: {item.original_statement}\nTYPE: opinion\nSOURCES: None (subjective opinion)."
+                )
+                return
             all_queries.extend(q_list[:2])
             raw_hits, provs = await search_agg.search(
                 queries=q_list,
@@ -571,9 +590,11 @@ class GeminiFactService:
                 )
             else:
                 src_lines = "  - NO EXTERNAL SOURCES FOUND."
-            evidence_blocks.append(
+            evidence_blocks[idx] = (
                 f"CLAIM {idx + 1}: {item.original_statement}\nTYPE: {item.claim_type} | TOPIC: {item.domain_topic}\nRETRIEVED EVIDENCE:\n{src_lines}"
             )
+
+        await asyncio.gather(*(_research_claim(i, it) for i, it in enumerate(extracted.claims)))
 
         verify_cfg = types.GenerateContentConfig(
             response_mime_type="application/json",
@@ -616,6 +637,17 @@ class GeminiFactService:
 
     async def verify_text(self, text: str) -> FactCheckReport:
         t0 = time.perf_counter()
+        cache_key = " ".join(text.split()).lower()
+        if self._injected_client is None:
+            cached = self._report_cache.get(cache_key)
+            if cached and (time.monotonic() - cached[0]) < 600.0:
+                return cached[1].model_copy(
+                    update={
+                        "report_id": f"FC-{secrets.token_hex(4).upper()}",
+                        "processing_ms": max(1, int((time.perf_counter() - t0) * 1000)),
+                    }
+                )
+
         now_iso = datetime.now(timezone.utc).isoformat()
         text_chunks = _chunk_text_intelligently(text, max_chars=3600)
 
@@ -701,7 +733,7 @@ class GeminiFactService:
                         explanation=explanation,
                         real_world_info=real_world_info,
                         ai_interpretation_note=(
-                            f"Analyzed by {self.model} with live Google Search grounding; verdict derived from retrieved web chunks."
+                            f"Analyzed by {active_model_used} with live web grounding; verdict derived strictly from retrieved external sources."
                         ),
                         market_data_notice=market_notice,
                         supporting_evidence=supporting,
@@ -736,7 +768,7 @@ class GeminiFactService:
         summary = " ".join(dict.fromkeys(chunk_summaries))
 
         elapsed_ms = int((time.perf_counter() - t0) * 1000)
-        return FactCheckReport(
+        report = FactCheckReport(
             report_id=f"FC-{secrets.token_hex(4).upper()}",
             submitted_text=text,
             overall_credibility_score=overall_score,
@@ -757,3 +789,9 @@ class GeminiFactService:
             checked_at=now_iso,
             processing_ms=elapsed_ms,
         )
+        if self._injected_client is None:
+            if len(self._report_cache) >= 64:
+                oldest = next(iter(self._report_cache))
+                del self._report_cache[oldest]
+            self._report_cache[cache_key] = (time.monotonic(), report)
+        return report

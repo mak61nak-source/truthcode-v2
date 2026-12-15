@@ -1,3 +1,4 @@
+import asyncio
 import html
 import os
 import re
@@ -56,7 +57,7 @@ class LiveSearchAggregator:
     plus zero-key authoritative APIs (World Bank, REST Countries, CoinGecko, Crossref, Wikipedia, Wikinews).
     """
 
-    def __init__(self, timeout_sec: float = 8.0) -> None:
+    def __init__(self, timeout_sec: float = 4.0) -> None:
         self.timeout_sec = timeout_sec
 
     def active_providers(self) -> List[str]:
@@ -92,76 +93,44 @@ class LiveSearchAggregator:
         async with httpx.AsyncClient(timeout=self.timeout_sec, headers=headers, follow_redirects=True) as client:
             primary_q = queries[0] if queries else claim_text
 
-            # 1. Commercial Web Search APIs (if configured in environment)
             tavily_key = os.getenv("TAVILY_API_KEY", "").strip()
-            if tavily_key:
-                hits = await self._search_tavily(client, tavily_key, primary_q)
-                if hits:
-                    results.extend(hits)
-                    used_providers.append("Tavily Web Search")
-
             serper_key = os.getenv("SERPER_API_KEY", "").strip()
-            if serper_key:
-                hits = await self._search_serper(client, serper_key, primary_q)
-                if hits:
-                    results.extend(hits)
-                    used_providers.append("Serper Google Search")
-
             brave_key = os.getenv("BRAVE_API_KEY", "").strip()
+
+            async def _run_named(name: str, coro):
+                try:
+                    return name, await coro
+                except Exception:
+                    return name, []
+
+            tasks = [
+                _run_named("World Bank / REST Countries", self._search_world_bank_and_countries(client, claim_text)),
+                _run_named("Wikipedia Live", self._search_mediawiki(client, "https://en.wikipedia.org", "Wikipedia Live", queries[:2])),
+                _run_named("Wikinews Live", self._search_mediawiki(client, "https://en.wikinews.org", "Wikinews Live", [primary_q])),
+            ]
+
+            if tavily_key:
+                tasks.append(_run_named("Tavily Web Search", self._search_tavily(client, tavily_key, primary_q)))
+            if serper_key:
+                tasks.append(_run_named("Serper Google Search", self._search_serper(client, serper_key, primary_q)))
             if brave_key:
-                hits = await self._search_brave(client, brave_key, primary_q)
-                if hits:
-                    results.extend(hits)
-                    used_providers.append("Brave Search API")
-
-            # Zero-key live open-web search fallback when no commercial search key is set
+                tasks.append(_run_named("Brave Search API", self._search_brave(client, brave_key, primary_q)))
             if not (tavily_key or serper_key or brave_key):
-                ddg_hits = await self._search_duckduckgo(client, primary_q)
-                if dgg_ok := bool(ddg_hits):
-                    results.extend(ddg_hits)
-                    used_providers.append("Live Web Search (DuckDuckGo)")
-                elif len(queries) > 1:
-                    ddg_alt = await self._search_duckduckgo(client, queries[1])
-                    if ddg_alt:
-                        results.extend(ddg_alt)
-                        used_providers.append("Live Web Search (DuckDuckGo)")
+                tasks.append(_run_named("Live Web Search (DuckDuckGo)", self._search_duckduckgo(client, primary_q)))
 
-            # 2. Authoritative Structured APIs (always available without API keys)
-            wb_hits = await self._search_world_bank_and_countries(client, claim_text)
-            if wb_hits:
-                results.extend(wb_hits)
-                used_providers.append("World Bank / REST Countries")
-
-            if domain_topic.lower().startswith("finance") or any(
-                k in claim_text.lower() for k in CRYPTO_IDS
-            ):
-                cg_hits = await self._search_coingecko(client, claim_text)
-                if cg_hits:
-                    results.extend(cg_hits)
-                    used_providers.append("CoinGecko Market Data")
+            if domain_topic.lower().startswith("finance") or any(k in claim_text.lower() for k in CRYPTO_IDS):
+                tasks.append(_run_named("CoinGecko Market Data", self._search_coingecko(client, claim_text)))
 
             if domain_topic.lower().startswith("science") or any(
                 k in claim_text.lower() for k in ("study", "research", "paper", "discovery", "vaccine", "climate")
             ):
-                cr_hits = await self._search_crossref(client, primary_q)
-                if cr_hits:
-                    results.extend(cr_hits)
-                    used_providers.append("Crossref Peer-Reviewed")
+                tasks.append(_run_named("Crossref Peer-Reviewed", self._search_crossref(client, primary_q)))
 
-            # 3. Wikipedia & Wikinews Live
-            wiki_hits = await self._search_mediawiki(
-                client, "https://en.wikipedia.org", "Wikipedia Live", queries[:2]
-            )
-            if wiki_hits:
-                results.extend(wiki_hits)
-                used_providers.append("Wikipedia Live")
-
-            news_hits = await self._search_mediawiki(
-                client, "https://en.wikinews.org", "Wikinews Live", [primary_q]
-            )
-            if news_hits:
-                results.extend(news_hits)
-                used_providers.append("Wikinews Live")
+            completed = await asyncio.gather(*tasks)
+            for pname, hits in completed:
+                if hits:
+                    results.extend(hits)
+                    used_providers.append(pname)
 
         return results, list(dict.fromkeys(used_providers))
 
