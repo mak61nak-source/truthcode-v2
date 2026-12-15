@@ -234,10 +234,10 @@ def _classify_api_error(exc: Exception) -> GeminiServiceError:
             503,
             f"Configured Gemini model is unavailable ({msg[:180]}). Update GEMINI_MODEL in v2/backend/.env (e.g. gemini-3.5-flash-lite).",
         )
-    if "timeout" in low or "timed out" in low or "connect" in low:
+    if "timeout" in low or "timed out" in low or "deadline_exceeded" in low or "504" in low or "connect" in low:
         return GeminiServiceError(
             504,
-            "Timed out waiting for Gemini API / Google Search grounding response.",
+            "Timed out waiting for Gemini API response. Please retry or submit fewer claims at once.",
         )
     return GeminiServiceError(502, f"Gemini verification request failed: {msg[:240]}")
 
@@ -394,9 +394,9 @@ class GeminiFactService:
                 500,
                 "Official `google-genai` SDK is not installed on the backend.",
             ) from exc
-        # Disable SDK's 31s exponential backoff retries so fallback runs immediately
+        # Allow 45s per model call while disabling slow multi-retry backoff
         http_opts = types.HttpOptions(
-            timeout=15000,
+            timeout=45000,
             retry_options=types.HttpRetryOptions(attempts=1),
         )
         self._cached_client = genai.Client(api_key=api_key, http_options=http_opts)
@@ -434,6 +434,9 @@ class GeminiFactService:
                     or "unavailable" in err_low
                     or "503" in err_low
                     or "high demand" in err_low
+                    or "deadline_exceeded" in err_low
+                    or "504" in err_low
+                    or "timed out" in err_low
                 ):
                     continue
                 if "429" in err_low or "resource_exhausted" in err_low or "quota" in err_low:
