@@ -4,6 +4,7 @@ import os
 import re
 from typing import Any, Dict, List, Optional, Tuple
 from urllib.parse import parse_qs, unquote, urlparse
+import xml.etree.ElementTree as ET
 
 import httpx
 
@@ -105,7 +106,7 @@ class LiveSearchAggregator:
 
             tasks = [
                 _run_named("World Bank / REST Countries", self._search_world_bank_and_countries(client, claim_text)),
-                _run_named("Wikipedia Live", self._search_mediawiki(client, "https://en.wikipedia.org", "Wikipedia Live", queries[:2])),
+                _run_named("Wikipedia Live", self._search_mediawiki(client, "https://en.wikipedia.org", "Wikipedia Live", queries[:2], deep_query=claim_text)),
                 _run_named("Wikinews Live", self._search_mediawiki(client, "https://en.wikinews.org", "Wikinews Live", [primary_q])),
             ]
 
@@ -116,6 +117,9 @@ class LiveSearchAggregator:
             if brave_key:
                 tasks.append(_run_named("Brave Search API", self._search_brave(client, brave_key, primary_q)))
             if not (tavily_key or serper_key or brave_key):
+                tasks.append(_run_named("Live Web Search (Bing)", self._search_bing_rss(client, primary_q, news=False)))
+                tasks.append(_run_named("Live News Search (Bing News)", self._search_bing_rss(client, primary_q, news=True)))
+                tasks.append(_run_named("Google News RSS", self._search_google_news_rss(client, primary_q)))
                 tasks.append(_run_named("Live Web Search (DuckDuckGo)", self._search_duckduckgo(client, primary_q)))
 
             if domain_topic.lower().startswith("finance") or any(k in claim_text.lower() for k in CRYPTO_IDS):
@@ -348,9 +352,16 @@ class LiveSearchAggregator:
         base_url: str,
         provider_name: str,
         queries: List[str],
+        deep_query: str = "",
     ) -> List[Dict[str, Any]]:
         out: List[Dict[str, Any]] = []
         seen = set()
+        deep_terms = [
+            t
+            for t in re.findall(r"[a-z0-9]{3,}", (deep_query or " ".join(queries)).lower())
+            if t not in ("the", "and", "for", "with", "that", "this", "calendar", "year")
+        ]
+
         for q in queries:
             if not q.strip():
                 continue
@@ -394,7 +405,40 @@ class LiveSearchAggregator:
                 if er.status_code != 200:
                     continue
                 pages = er.json().get("query", {}).get("pages", {})
-                for t in titles:
+
+                # Fetch deep section paragraphs on the top matched Wikipedia page
+                deep_extract = ""
+                if deep_query and titles:
+                    try:
+                        dr = await client.get(
+                            f"{base_url}/w/api.php",
+                            params={
+                                "action": "query",
+                                "prop": "extracts",
+                                "explaintext": 1,
+                                "titles": titles[0],
+                                "format": "json",
+                            },
+                        )
+                        if dr.status_code == 200:
+                            dpages = dr.json().get("query", {}).get("pages", {})
+                            dpage = next(iter(dpages.values()), {})
+                            full_txt = str(dpage.get("extract") or "")
+                            if full_txt and deep_terms:
+                                paras = [p.strip() for p in re.split(r"\n+", full_txt) if len(p.strip()) >= 40]
+                                scored = []
+                                for p in paras:
+                                    plow = p.lower()
+                                    score = sum(2 if re.match(r"^\d{4}$", t) else 1 for t in deep_terms if t in plow)
+                                    if score > 0:
+                                        scored.append((score, p))
+                                scored.sort(key=lambda x: x[0], reverse=True)
+                                if scored:
+                                    deep_extract = " | ".join(p for _, p in scored[:2])[:500]
+                    except Exception:
+                        pass
+
+                for idx_t, t in enumerate(titles):
                     page = next((p for p in pages.values() if p.get("title") == t), None)
                     if not page or not page.get("extract"):
                         continue
@@ -404,7 +448,13 @@ class LiveSearchAggregator:
                         ts = str(revs[0].get("timestamp", ""))[:10]
                     sec_match = snippet_by_title.get(t, "")
                     intro = str(page["extract"]).strip()
-                    combined_snip = f"{sec_match} — {intro}" if sec_match and sec_match.lower() not in intro.lower() else intro
+                    parts = []
+                    if idx_t == 0 and deep_extract:
+                        parts.append(deep_extract)
+                    if sec_match and sec_match.lower() not in intro.lower():
+                        parts.append(sec_match)
+                    parts.append(intro)
+                    combined_snip = " — ".join(parts)
                     out.append(
                         {
                             "url": f"{base_url}/wiki/{t.replace(' ', '_')}",
@@ -412,12 +462,88 @@ class LiveSearchAggregator:
                             "publisher": provider_name,
                             "provider": provider_name,
                             "published_date": ts or "Recent revision",
-                            "snippet": combined_snip[:650],
+                            "snippet": combined_snip[:750],
                         }
                     )
             except Exception:
                 continue
         return out
+
+    async def _search_bing_rss(
+        self, client: httpx.AsyncClient, query: str, *, news: bool = False
+    ) -> List[Dict[str, Any]]:
+        if not query.strip():
+            return []
+        try:
+            endpoint = "https://www.bing.com/news/search" if news else "https://www.bing.com/search"
+            r = await client.get(endpoint, params={"q": query, "format": "rss"})
+            if r.status_code != 200 or not r.text:
+                return []
+            root = ET.fromstring(r.text)
+            out: List[Dict[str, Any]] = []
+            for item in root.findall(".//item")[:5]:
+                title = html.unescape(item.findtext("title") or "").strip()
+                raw_link = (item.findtext("link") or "").strip()
+                desc = html.unescape(re.sub(r"<[^>]+>", "", item.findtext("description") or "")).strip()
+                pub_date = (item.findtext("pubDate") or "Live web index").strip()
+
+                href = raw_link
+                if "apiclick.aspx" in raw_link or "url=" in raw_link:
+                    qs = parse_qs(urlparse(raw_link).query)
+                    if qs.get("url"):
+                        href = unquote(qs["url"][0])
+                if not href.startswith("http") or not title:
+                    continue
+                dom = urlparse(href).netloc
+                out.append(
+                    {
+                        "url": href,
+                        "title": title,
+                        "publisher": dom,
+                        "provider": "Live News Search (Bing News)" if news else "Live Web Search (Bing)",
+                        "published_date": pub_date[:25],
+                        "snippet": desc[:600] or title,
+                    }
+                )
+            return out
+        except Exception:
+            return []
+
+    async def _search_google_news_rss(
+        self, client: httpx.AsyncClient, query: str
+    ) -> List[Dict[str, Any]]:
+        if not query.strip():
+            return []
+        try:
+            r = await client.get(
+                "https://news.google.com/rss/search",
+                params={"q": query, "hl": "en-US", "gl": "US", "ceid": "US:en"},
+            )
+            if r.status_code != 200 or not r.text:
+                return []
+            root = ET.fromstring(r.text)
+            out: List[Dict[str, Any]] = []
+            for item in root.findall(".//item")[:4]:
+                title = html.unescape(item.findtext("title") or "").strip()
+                link = (item.findtext("link") or "").strip()
+                pub_date = (item.findtext("pubDate") or "Live news").strip()
+                src_el = item.find("source")
+                pub_name = (src_el.text or "").strip() if src_el is not None else "Google News"
+                if not link.startswith("http") or not title:
+                    continue
+                out.append(
+                    {
+                        "url": link,
+                        "title": title,
+                        "publisher": pub_name or "Google News",
+                        "provider": "Google News RSS",
+                        "published_date": pub_date[:25],
+                        "snippet": f"{title} ({pub_name}, {pub_date[:16]}).",
+                    }
+                )
+            return out
+        except Exception:
+            return []
 
     async def _search_duckduckgo(
         self, client: httpx.AsyncClient, query: str
