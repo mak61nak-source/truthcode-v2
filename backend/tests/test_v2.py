@@ -484,3 +484,42 @@ def test_trained_text_fake_news_model_artifact_and_inference(client):
     info = client.get("/api/v1/model-info").json()
     assert info["text_model"]["weights_loaded"] is True
     assert info["text_model"]["metrics"]["total_samples"] == metrics["total_samples"]
+
+
+
+def test_private_link_access_gate(client, monkeypatch):
+    monkeypatch.setenv("PRIVATE_ACCESS_TOKEN", "my-secret-invite-token")
+
+    # Health check & robots stay accessible cleanly
+    assert client.get("/api/v1/health").status_code == 200
+    robots = client.get("/robots.txt")
+    assert robots.status_code == 200
+    assert "Disallow: /" in robots.text
+
+    # Unauthenticated requests blocked with 403 + noindex header
+    locked_home = client.get("/")
+    assert locked_home.status_code == 403
+    assert "Invite link required" in locked_home.text
+    assert "noindex" in locked_home.headers.get("x-robots-tag", "")
+
+    locked_api = client.get("/api/v1/factcheck/providers")
+    assert locked_api.status_code == 403
+
+    # Wrong token blocked
+    wrong = client.get("/?access=wrong-token", follow_redirects=False)
+    assert wrong.status_code == 403
+    assert "Invalid access key" in wrong.text
+
+    # Valid invite link sets HttpOnly cookie and unlocks portal + API
+    unlock = client.get("/?access=my-secret-invite-token", follow_redirects=False)
+    assert unlock.status_code == 302
+    assert "truthcode_access" in unlock.cookies
+
+    unlocked_api = client.get("/api/v1/factcheck/providers")
+    assert unlocked_api.status_code == 200
+    assert "gemini_configured" in unlocked_api.json()
+
+    # Header X-Access-Token also unlocks API calls cleanly
+    client.cookies.clear()
+    hdr_ok = client.get("/api/v1/factcheck/providers", headers={"X-Access-Token": "my-secret-invite-token"})
+    assert hdr_ok.status_code == 200

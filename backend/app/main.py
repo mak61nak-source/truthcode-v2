@@ -1,5 +1,7 @@
 import base64
 from datetime import datetime, timezone
+import hashlib
+import hmac
 import json
 import os
 from pathlib import Path
@@ -9,9 +11,9 @@ import time
 from typing import Any, Dict, List
 
 from dotenv import load_dotenv
-from fastapi import FastAPI, File, HTTPException, Response, UploadFile
+from fastapi import FastAPI, File, HTTPException, Request, Response, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse
+from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, PlainTextResponse, RedirectResponse
 from fastapi.staticfiles import StaticFiles
 
 from .factcheck.engine import UniversalFactCheckEngine
@@ -155,6 +157,129 @@ app.add_middleware(
     allow_methods=["*"],
     allow_headers=["*"],
 )
+
+ACCESS_COOKIE_NAME = "truthcode_access"
+
+LOCKED_PORTAL_HTML = """<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <meta name="robots" content="noindex, nofollow, noarchive" />
+    <title>TruthCode — Private Access Required</title>
+    <style>
+      body { margin:0; min-height:100vh; display:flex; align-items:center; justify-content:center;
+             background:#F2EDE4; color:#0B0B0C; font-family:system-ui,-apple-system,sans-serif; padding:24px; }
+      .card { max-width:460px; width:100%; background:#FAF7F2; border:1px solid #1C1B19; padding:32px; }
+      .kicker { font-family:ui-monospace,monospace; font-size:11px; letter-spacing:0.14em; text-transform:uppercase; color:#C8102E; margin-bottom:10px; }
+      h1 { font-family:Georgia,serif; font-size:30px; font-weight:400; margin:0 0 12px; }
+      p { font-size:14px; line-height:1.55; color:#4A4740; margin:0 0 20px; }
+      form { display:flex; flex-direction:column; gap:10px; }
+      input { padding:10px 12px; border:1px solid #1C1B19; background:#F2EDE4; font-family:ui-monospace,monospace; font-size:13px; }
+      button { padding:11px 16px; border:1px solid #0B0B0C; background:#0B0B0C; color:#FAF7F2;
+               font-family:ui-monospace,monospace; font-size:12px; text-transform:uppercase; letter-spacing:0.08em; cursor:pointer; }
+      button:hover { background:#C8102E; border-color:#C8102E; }
+      .err { font-family:ui-monospace,monospace; font-size:11px; color:#C8102E; margin-bottom:12px; }
+    </style>
+  </head>
+  <body>
+    <main class="card">
+      <div class="kicker">TRUTHCODE V2 · PRIVATE PORTAL</div>
+      <h1>Invite link required</h1>
+      <p>This verification portal is private and restricted to authorized invite links.</p>
+      __ERR_BLOCK__
+      <form method="get" action="/">
+        <input type="password" name="access" placeholder="Paste invite access key" required autocomplete="off" />
+        <button type="submit">Unlock Portal →</button>
+      </form>
+    </main>
+  </body>
+</html>"""
+
+
+def _derive_session_token(raw_token: str) -> str:
+    return hmac.new(raw_token.encode("utf-8"), b"truthcode-private-session-v1", hashlib.sha256).hexdigest()
+
+
+@app.middleware("http")
+async def private_link_gate(request: Request, call_next):
+    required = os.getenv("PRIVATE_ACCESS_TOKEN", "").strip()
+    if not required:
+        return await call_next(request)
+
+    path = request.url.path
+    if path == "/api/v1/health":
+        return await call_next(request)
+
+    if path == "/robots.txt":
+        return PlainTextResponse(
+            "User-agent: *\nDisallow: /\n",
+            headers={"X-Robots-Tag": "noindex, nofollow, noarchive"},
+        )
+
+    expected_cookie = _derive_session_token(required)
+    is_https = request.url.scheme == "https" or request.headers.get("x-forwarded-proto", "").lower() == "https"
+    query_token = (request.query_params.get("access") or "").strip()
+    header_token = (request.headers.get("x-access-token") or "").strip()
+    cookie_val = (request.cookies.get(ACCESS_COOKIE_NAME) or "").strip()
+
+    query_ok = bool(query_token) and (
+        secrets.compare_digest(query_token, required)
+        or (" " in query_token and "+" in required and secrets.compare_digest(query_token.replace(" ", "+"), required))
+    )
+    header_ok = bool(header_token) and secrets.compare_digest(header_token, required)
+    cookie_ok = bool(cookie_val) and secrets.compare_digest(cookie_val, expected_cookie)
+
+    if query_ok and request.method == "GET" and not path.startswith("/api/"):
+        resp = RedirectResponse(url=path or "/", status_code=302)
+        resp.set_cookie(
+            key=ACCESS_COOKIE_NAME,
+            value=expected_cookie,
+            max_age=30 * 24 * 3600,
+            httponly=True,
+            samesite="lax",
+            secure=is_https,
+            path="/",
+        )
+        resp.headers["X-Robots-Tag"] = "noindex, nofollow, noarchive"
+        resp.headers["Cache-Control"] = "no-store"
+        return resp
+
+    if query_ok or header_ok or cookie_ok:
+        response = await call_next(request)
+        if query_ok or header_ok:
+            response.set_cookie(
+                key=ACCESS_COOKIE_NAME,
+                value=expected_cookie,
+                max_age=30 * 24 * 3600,
+                httponly=True,
+                samesite="lax",
+                secure=is_https,
+                path="/",
+            )
+        response.headers["X-Robots-Tag"] = "noindex, nofollow, noarchive"
+        return response
+
+    if path.startswith("/api/"):
+        return JSONResponse(
+            status_code=403,
+            content={"detail": "Private portal: valid invite link or access token required."},
+            headers={"X-Robots-Tag": "noindex, nofollow, noarchive"},
+        )
+
+    err_html = (
+        '<div class="err">Invalid access key. Open the full invite link shared by the owner.</div>'
+        if query_token
+        else ""
+    )
+    return HTMLResponse(
+        content=LOCKED_PORTAL_HTML.replace("__ERR_BLOCK__", err_html),
+        status_code=403,
+        headers={
+            "X-Robots-Tag": "noindex, nofollow, noarchive",
+            "Cache-Control": "no-store",
+        },
+    )
 
 
 def _analyze_bytes(raw_bytes: bytes, filename: str, mime: str) -> Dict[str, Any]:
