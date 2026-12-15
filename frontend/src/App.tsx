@@ -1,5 +1,5 @@
 import React from 'react';
-import { BrowserRouter, Link, Route, Routes, useLocation } from 'react-router-dom';
+import { HashRouter, Link, Route, Routes, useLocation } from 'react-router-dom';
 import { AnalyzePage } from './pages/AnalyzePage';
 import { ModelPage } from './pages/ModelPage';
 import { HistoryPage } from './pages/HistoryPage';
@@ -7,7 +7,7 @@ import { HistoryPage } from './pages/HistoryPage';
 const Nav: React.FC = () => {
   const loc = useLocation();
   const links = [
-    { to: '/', label: 'Analyze Image' },
+    { to: '/', label: 'Analyze & Verify' },
     { to: '/model', label: 'AI Model & Metrics' },
     { to: '/history', label: 'Archive History' },
   ];
@@ -53,7 +53,7 @@ const Nav: React.FC = () => {
 
 export const App: React.FC = () => {
   return (
-    <BrowserRouter>
+    <HashRouter>
       <div className="min-h-screen flex flex-col bg-[var(--paper)] text-[var(--ink)]">
         <Nav />
         <main className="flex-1">
@@ -66,12 +66,12 @@ export const App: React.FC = () => {
         </main>
         <footer className="border-t border-[var(--rule)] py-8 bg-[var(--paper)]">
           <div className="max-w-[1320px] mx-auto px-5 md:px-8 flex flex-wrap justify-between gap-4 font-mono-code text-[10px] tracking-[0.12em] uppercase text-[var(--ink-muted)]">
-            <span>TRUTHCODE V2 · SINGLE-IMAGE AI &amp; TAMPER FORENSICS</span>
-            <span>DUAL-BRANCH EFFICIENTNET-B0 + ELA + FFT + EXIF</span>
+            <span>TRUTHCODE V2 · AI-GENERATED &amp; FAKE IMAGE DETECTION</span>
+            <span>DUAL-BRANCH EFFICIENTNET-B0 + ELA + CAMERA CROP</span>
           </div>
         </footer>
       </div>
-    </BrowserRouter>
+    </HashRouter>
   );
 };
 

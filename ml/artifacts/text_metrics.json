@@ -1,0 +1,158 @@
+{
+  "model_name": "TruthCode Text Credibility Classifier v1",
+  "architecture": "TF-IDF (Unigram + Bigram) + Style Features + L2 Logistic Regression",
+  "dataset": "GonzaloA/fake_news (ISOT Real vs Fake News, dateline-sanitized)",
+  "total_samples": 2000,
+  "real_samples": 1000,
+  "fake_samples": 1000,
+  "train_samples": 1600,
+  "test_samples": 400,
+  "vocab_size": 8000,
+  "accuracy": 0.94,
+  "macro_f1": 0.94,
+  "roc_auc": 0.9909,
+  "precision_real": 0.9272,
+  "recall_real": 0.955,
+  "precision_fake": 0.9536,
+  "recall_fake": 0.925,
+  "confusion_matrix": [
+    [
+      185,
+      15
+    ],
+    [
+      9,
+      191
+    ]
+  ],
+  "labels": [
+    "Fake / Sensationalist",
+    "Real News Style"
+  ],
+  "top_real_indicators": [
+    {
+      "token": "said",
+      "weight": 3.104
+    },
+    {
+      "token": "said_on",
+      "weight": 2.619
+    },
+    {
+      "token": "wire_agency",
+      "weight": 2.311
+    },
+    {
+      "token": "minister",
+      "weight": 2.216
+    },
+    {
+      "token": "agency",
+      "weight": 2.17
+    },
+    {
+      "token": "its",
+      "weight": 1.98
+    },
+    {
+      "token": "said_the",
+      "weight": 1.915
+    },
+    {
+      "token": "president_donald",
+      "weight": 1.84
+    },
+    {
+      "token": "on_wednesday",
+      "weight": 1.799
+    },
+    {
+      "token": "said_in",
+      "weight": 1.747
+    },
+    {
+      "token": "on_thursday",
+      "weight": 1.687
+    },
+    {
+      "token": "wednesday",
+      "weight": 1.603
+    },
+    {
+      "token": "on_friday",
+      "weight": 1.592
+    },
+    {
+      "token": "government",
+      "weight": 1.548
+    },
+    {
+      "token": "on_monday",
+      "weight": 1.54
+    }
+  ],
+  "top_fake_indicators": [
+    {
+      "token": "video",
+      "weight": -2.972
+    },
+    {
+      "token": "via",
+      "weight": -2.406
+    },
+    {
+      "token": "hillary",
+      "weight": -1.968
+    },
+    {
+      "token": "image",
+      "weight": -1.94
+    },
+    {
+      "token": "america",
+      "weight": -1.89
+    },
+    {
+      "token": "featured",
+      "weight": -1.859
+    },
+    {
+      "token": "watch",
+      "weight": -1.835
+    },
+    {
+      "token": "obama",
+      "weight": -1.819
+    },
+    {
+      "token": "american",
+      "weight": -1.818
+    },
+    {
+      "token": "this",
+      "weight": -1.803
+    },
+    {
+      "token": "featured_image",
+      "weight": -1.737
+    },
+    {
+      "token": "image_via",
+      "weight": -1.694
+    },
+    {
+      "token": "here",
+      "weight": -1.69
+    },
+    {
+      "token": "you",
+      "weight": -1.688
+    },
+    {
+      "token": "these",
+      "weight": -1.607
+    }
+  ],
+  "training_seconds": 13.74,
+  "trained_at": "2026-12-14T10:47:36.119358+00:00"
+}

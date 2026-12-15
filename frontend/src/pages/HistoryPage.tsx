@@ -1,6 +1,8 @@
 import React, { useEffect, useState } from 'react';
 import { Link } from 'react-router-dom';
 import { AnalysisSummary, api } from '../api';
+import { downloadForensicPdf } from '../forensics/pdfExport';
+import { getLocalAnalysis } from '../forensics/storage';
 
 export const HistoryPage: React.FC = () => {
   const [items, setItems] = useState<AnalysisSummary[]>([]);
@@ -15,7 +17,7 @@ export const HistoryPage: React.FC = () => {
         <div>
           <h1 className="font-serif-display text-4xl md:text-5xl mb-2">Analysis Archive</h1>
           <p className="text-sm text-[var(--ink-soft)]">
-            Recent single-image forensic inspections stored by the backend.
+            Recent single-image forensic inspections stored in your browser session.
           </p>
         </div>
         <Link to="/" className="tc-btn tc-btn-primary text-xs">
@@ -58,14 +60,16 @@ export const HistoryPage: React.FC = () => {
                     <Link to={`/analysis/${it.analysis_id}`} className="underline font-medium">
                       Inspect
                     </Link>
-                    <a
-                      href={`/api/v1/analyses/${it.analysis_id}/pdf`}
-                      target="_blank"
-                      rel="noopener noreferrer"
-                      className="underline text-[var(--stamp)]"
+                    <button
+                      type="button"
+                      onClick={() => {
+                        const rec = getLocalAnalysis(it.analysis_id);
+                        if (rec) downloadForensicPdf(rec);
+                      }}
+                      className="underline text-[var(--stamp)] cursor-pointer"
                     >
                       PDF
-                    </a>
+                    </button>
                   </td>
                 </tr>
               ))}

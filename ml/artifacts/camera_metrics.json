@@ -1,0 +1,31 @@
+{
+  "model_name": "TruthCode Camera Detect-Crop & Classify Model",
+  "architecture": "Gradient Subject Auto-Cropper + Camera-Domain Forensic MLP (36 -> 32 -> 1)",
+  "dataset": "Parveshiiii/AI-vs-Real Camera Re-Capture Corpus (500 Real + 500 AI Frames)",
+  "total_samples": 1000,
+  "real_samples": 500,
+  "ai_samples": 500,
+  "train_samples": 800,
+  "test_samples": 200,
+  "crop_energy_factor": 0.85,
+  "crop_pad_frac": 0.02,
+  "crop_mean_iou": 0.8673,
+  "accuracy": 0.8,
+  "macro_f1": 0.7993,
+  "roc_auc": 0.8875,
+  "confusion_matrix": [
+    [
+      74,
+      26
+    ],
+    [
+      14,
+      86
+    ]
+  ],
+  "labels": [
+    "AI-Generated Screen/Print",
+    "Real Camera Capture"
+  ],
+  "trained_at": "2026-12-14T10:53:17.739254+00:00"
+}

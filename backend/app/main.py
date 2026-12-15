@@ -8,17 +8,24 @@ import sqlite3
 import time
 from typing import Any, Dict, List
 
+from dotenv import load_dotenv
 from fastapi import FastAPI, File, HTTPException, Response, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
 
+from .factcheck.engine import UniversalFactCheckEngine
+from .factcheck.gemini_service import GeminiServiceError
+from .factcheck.schemas import FactCheckRequest
+from .factcheck.text_model import get_text_model_status
 from .forensics.classifier import classify_image, get_model_status
 from .forensics.samples import SAMPLE_REGISTRY, get_sample_bytes
 from .forensics.signals import extract_forensic_signals
 from .pdf_dossier import build_single_image_pdf
 
 BASE_DIR = Path(__file__).resolve().parents[1]
+load_dotenv(BASE_DIR / ".env", override=False)
+load_dotenv(BASE_DIR.parent / ".env", override=False)
 DB_PATH = BASE_DIR / "truthcode_v2.db"
 FRONTEND_DIST = Path(os.getenv("FRONTEND_DIST_DIR", str(BASE_DIR.parent / "frontend" / "dist")))
 
@@ -40,6 +47,56 @@ def _init_db() -> None:
             )
             """
         )
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS fact_checks (
+                report_id TEXT PRIMARY KEY,
+                overall_credibility_score REAL NOT NULL,
+                total_claims INTEGER NOT NULL,
+                payload_json TEXT NOT NULL,
+                checked_at TEXT NOT NULL
+            )
+            """
+        )
+
+
+def _save_fact_check(payload: Dict[str, Any]) -> None:
+    with sqlite3.connect(DB_PATH) as conn:
+        conn.execute(
+            "INSERT INTO fact_checks (report_id, overall_credibility_score, total_claims, payload_json, checked_at) VALUES (?, ?, ?, ?, ?)",
+            (
+                payload["report_id"],
+                payload["overall_credibility_score"],
+                payload["total_claims"],
+                json.dumps(payload),
+                payload["checked_at"],
+            ),
+        )
+
+
+def _get_fact_check(report_id: str) -> Dict[str, Any] | None:
+    with sqlite3.connect(DB_PATH) as conn:
+        row = conn.execute(
+            "SELECT payload_json FROM fact_checks WHERE report_id = ?", (report_id,)
+        ).fetchone()
+    return json.loads(row[0]) if row else None
+
+
+def _list_fact_checks(limit: int = 25) -> List[Dict[str, Any]]:
+    with sqlite3.connect(DB_PATH) as conn:
+        rows = conn.execute(
+            "SELECT report_id, overall_credibility_score, total_claims, checked_at FROM fact_checks ORDER BY checked_at DESC LIMIT ?",
+            (limit,),
+        ).fetchall()
+    return [
+        {
+            "report_id": r[0],
+            "overall_credibility_score": r[1],
+            "total_claims": r[2],
+            "checked_at": r[3],
+        }
+        for r in rows
+    ]
 
 
 def _save_analysis(record: Dict[str, Any]) -> None:
@@ -88,6 +145,7 @@ def _list_analyses(limit: int = 30) -> List[Dict[str, Any]]:
 
 
 _init_db()
+fact_engine = UniversalFactCheckEngine()
 
 app = FastAPI(title="TruthCode v2 — Single-Image AI & Tamper Forensics", version="2.0.0")
 app.add_middleware(
@@ -148,7 +206,9 @@ def health():
 
 @app.get("/api/v1/model-info")
 def model_info():
-    return get_model_status()
+    info = get_model_status()
+    info["text_model"] = get_text_model_status()
+    return info
 
 
 @app.get("/api/v1/samples")
@@ -215,6 +275,44 @@ def download_pdf(analysis_id: str):
         media_type="application/pdf",
         headers={"Content-Disposition": f'attachment; filename="TruthCode-v2-{analysis_id}.pdf"'},
     )
+
+
+@app.get("/api/v1/factcheck/providers")
+def factcheck_providers():
+    gemini_ready = fact_engine.gemini.is_configured()
+    return {
+        "llm_provider": f"gemini ({fact_engine.gemini.model})" if gemini_ready else fact_engine.llm.provider_name,
+        "gemini_configured": gemini_ready,
+        "gemini_model": fact_engine.gemini.model,
+        "google_search_grounding": gemini_ready,
+        "search_providers": (
+            ["Google Search Grounding"] if gemini_ready else fact_engine.search.active_providers()
+        ),
+    }
+
+
+@app.post("/api/v1/factcheck")
+async def run_fact_check(payload: FactCheckRequest):
+    try:
+        report = await fact_engine.verify_text(payload.text)
+    except GeminiServiceError as exc:
+        raise HTTPException(status_code=exc.status_code, detail=exc.detail)
+    data = report.model_dump()
+    _save_fact_check(data)
+    return {"report": data}
+
+
+@app.get("/api/v1/factchecks")
+def list_fact_checks():
+    return {"items": _list_fact_checks()}
+
+
+@app.get("/api/v1/factchecks/{report_id}")
+def get_fact_check(report_id: str):
+    rec = _get_fact_check(report_id)
+    if not rec:
+        raise HTTPException(status_code=404, detail="Fact-check report not found.")
+    return {"report": rec}
 
 
 # Serve built React SPA in unified Docker / Hugging Face Spaces deployment
